@@ -123,6 +123,11 @@ void ssh2_hmac_cleanup(ssh2_hmac_ctx *ctx);
 #define SSH2_MLKEM_1024_PUBLIC_KEY_LEN  1568
 #define SSH2_MLKEM_1024_CIPHERTEXT      1568
 
+#define SSH2_SNTRUP761_SHARED_SECRET_LEN 32
+#define SSH2_SNTRUP761_PRIVATE_KEY_LEN   1763
+#define SSH2_SNTRUP761_PUBLIC_KEY_LEN    1158
+#define SSH2_SNTRUP761_CIPHERTEXT        1039
+
 #if LIBSSH2_RSA
 int ssh2_rsa_new(ssh2_rsa_ctx **rsa, LIBSSH2_SESSION *session,
                  const unsigned char *edata, size_t elen,
@@ -267,6 +272,15 @@ int ssh2_mlkem_get_sk(unsigned char *out_shared_key,
                       uint8_t *private_key,
                       uint8_t *server_ciphertext);
 #endif /* LIBSSH2_MLKEM */
+
+#if LIBSSH2_SNTRUP761
+/* Built-in implementation, see sntrup761.c */
+int ssh2_sntrup761_keypair(unsigned char *pk, unsigned char *sk);
+int ssh2_sntrup761_enc(unsigned char *c, unsigned char *k,
+                       const unsigned char *pk);
+int ssh2_sntrup761_dec(unsigned char *k, const unsigned char *c,
+                       const unsigned char *sk);
+#endif /* LIBSSH2_SNTRUP761 */
 
 int ssh2_cipher_init(ssh2_cipher_ctx *ctx, SSH2_CIPHER_T(algo),
                      unsigned char *iv, unsigned char *secret, int encrypt);

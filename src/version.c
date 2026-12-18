@@ -112,6 +112,13 @@ static const char *ssh2_build_options =
     "off"
 #endif
     " "
+    "SNTRUP761:"
+#if LIBSSH2_SNTRUP761
+    "on"
+#else
+    "off"
+#endif
+    " "
     "AES-GCM:"
 #if LIBSSH2_AES_GCM
     "on"

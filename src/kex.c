@@ -2752,6 +2752,315 @@ clean_exit:
     return ret;
 }
 #endif /* LIBSSH2_MLKEM */
+
+#if LIBSSH2_SNTRUP761
+static void kex_method_sntrup761x25519_cleanup(
+    LIBSSH2_SESSION *session, struct key_exchange_state_low *key_state)
+{
+    ssh2_zero_free(session,
+                   key_state->curve25519_public_key, SSH2_ED25519_KEY_LEN);
+    key_state->curve25519_public_key = NULL;
+
+    ssh2_zero_free(session,
+                   key_state->curve25519_private_key, SSH2_ED25519_KEY_LEN);
+    key_state->curve25519_private_key = NULL;
+
+    ssh2_zero_free(session,
+                   key_state->sntrup761_public_key,
+                   SSH2_SNTRUP761_PUBLIC_KEY_LEN);
+    key_state->sntrup761_public_key = NULL;
+
+    ssh2_zero_free(session,
+                   key_state->sntrup761_private_key,
+                   SSH2_SNTRUP761_PRIVATE_KEY_LEN);
+    key_state->sntrup761_private_key = NULL;
+
+    if(key_state->data)
+        SSH2_SAFEFREE(session, key_state->data);
+
+    key_state->state = ssh2_NB_state_idle;
+
+    if(key_state->exchange_state.state != ssh2_NB_state_idle)
+        kex_curve25519_exchange_state_cleanup(session,
+                                              &key_state->exchange_state);
+}
+
+/*
+ * Hybrid Streamlined NTRU Prime sntrup761 + x25519 Key Exchange
+ *
+ * Q_C = sntrup761 public key || x25519 public key
+ * Q_S = sntrup761 ciphertext || x25519 public key
+ * K   = string SHA512(sntrup761 shared secret || x25519 shared secret)
+ */
+static int kex_sntrup761x25519_sha512(
+    LIBSSH2_SESSION *session,
+    unsigned char *data, size_t data_len,
+    unsigned char public_t_key[SSH2_ED25519_KEY_LEN],
+    unsigned char private_t_key[SSH2_ED25519_KEY_LEN],
+    unsigned char public_pq_key[SSH2_SNTRUP761_PUBLIC_KEY_LEN],
+    unsigned char private_pq_key[SSH2_SNTRUP761_PRIVATE_KEY_LEN],
+    struct kmdhgGPshakex_state *exchange_state)
+{
+    int ret = 0;
+    int rc;
+
+    if(exchange_state->state == ssh2_NB_state_idle) {
+        /* Setup initial values */
+        exchange_state->k = ssh2_bn_init();
+        exchange_state->state = ssh2_NB_state_created;
+    }
+
+    if(exchange_state->state == ssh2_NB_state_created) {
+        /* parse INIT reply data */
+        unsigned char *server_public_key;
+        size_t public_t_key_len = SSH2_ED25519_KEY_LEN;
+        size_t public_pq_key_len = SSH2_SNTRUP761_PUBLIC_KEY_LEN;
+        unsigned char shared_secret[SSH2_SNTRUP761_SHARED_SECRET_LEN +
+                                    SSH2_ED25519_KEY_LEN];
+        size_t server_public_key_len;
+        size_t x25519_len;
+        struct string_buf buf;
+
+        if(!data) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_PROTO,
+                           "Missing host key data");
+            goto clean_exit;
+        }
+
+        ret = kex_proc_hostkey(session, &buf, exchange_state, data, data_len);
+        if(ret)
+            goto clean_exit;
+
+        /* server public key Q_S */
+        if(ssh2_get_string(&buf, &server_public_key, &server_public_key_len)) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_PROTO,
+                           "Unexpected sntrup761x25519 server public key");
+            goto clean_exit;
+        }
+
+        if(server_public_key_len !=
+           SSH2_SNTRUP761_CIPHERTEXT + SSH2_ED25519_KEY_LEN) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_HOSTKEY_INIT,
+                           "Unexpected sntrup761x25519 server "
+                           "public key length");
+            goto clean_exit;
+        }
+
+        /* server signature */
+        if(ssh2_get_string(&buf, &exchange_state->h_sig,
+                           &exchange_state->h_sig_len)) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_HOSTKEY_INIT,
+                           "Unexpected sntrup761x25519 server sig length");
+            goto clean_exit;
+        }
+
+        exchange_state->k_value_len = SSH2_SHA512_DIG_LEN + 4;
+
+        exchange_state->k_value =
+            SSH2_ALLOC(session, exchange_state->k_value_len);
+        if(!exchange_state->k_value) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_ALLOC,
+                           "Unable to allocate buffer for K");
+            goto clean_exit;
+        }
+        ssh2_htonu32(exchange_state->k_value, SSH2_SHA512_DIG_LEN);
+
+        /* Compute the sntrup761 shared secret */
+        rc = ssh2_sntrup761_dec(shared_secret, server_public_key,
+                                private_pq_key);
+        if(rc) {
+            ssh2_explicit_zero(shared_secret, sizeof(shared_secret));
+            ret = ssh2_err(session, LIBSSH2_ERROR_KEX_FAILURE,
+                           "Unable to create sntrup761 shared secret");
+            goto clean_exit;
+        }
+
+        /* Compute the x25519 shared secret K */
+        rc = ssh2_curve25519_gen_k(&exchange_state->k, private_t_key,
+                                   server_public_key +
+                                       SSH2_SNTRUP761_CIPHERTEXT);
+        if(rc) {
+            ssh2_explicit_zero(shared_secret, sizeof(shared_secret));
+            ret = ssh2_err(session, LIBSSH2_ERROR_KEX_FAILURE,
+                           "Unable to create curve25519 shared secret");
+            goto clean_exit;
+        }
+
+        /* The x25519 shared secret is a fixed-width 32-byte array, but
+           ssh2_bn_to_bin() omits leading zero bytes. Zero fill the field and
+           write the value right-aligned. */
+        x25519_len = ssh2_bn_bytes(exchange_state->k);
+        if(x25519_len == 0 || x25519_len > SSH2_ED25519_KEY_LEN) {
+            ssh2_explicit_zero(shared_secret, sizeof(shared_secret));
+            ret = ssh2_err(session, LIBSSH2_ERROR_OUT_OF_BOUNDARY,
+                           "Invalid curve25519 shared secret length");
+            goto clean_exit;
+        }
+        memset(shared_secret + SSH2_SNTRUP761_SHARED_SECRET_LEN, 0,
+               SSH2_ED25519_KEY_LEN);
+        if(ssh2_bn_to_bin(exchange_state->k,
+                          shared_secret + SSH2_SNTRUP761_SHARED_SECRET_LEN +
+                          SSH2_ED25519_KEY_LEN - x25519_len)) {
+            ssh2_explicit_zero(shared_secret, sizeof(shared_secret));
+            ret = ssh2_err(session, LIBSSH2_ERROR_OUT_OF_BOUNDARY,
+                           "Cannot write shared secret");
+            goto clean_exit;
+        }
+
+        /* verify hash */
+        rc = ssh2_hash(SSH2_SHA512_ALG, shared_secret,
+                       SSH2_SNTRUP761_SHARED_SECRET_LEN + SSH2_ED25519_KEY_LEN,
+                       exchange_state->k_value + 4, SSH2_SHA512_DIG_LEN);
+        ssh2_explicit_zero(shared_secret, sizeof(shared_secret));
+        if(!rc) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_HASH_CALC,
+                           "kex: failed to calculate hash");
+            goto clean_exit;
+        }
+
+        ret = kex_method_ec_sha_hash_create_verify(session, exchange_state,
+                 public_t_key, public_t_key_len,
+                 public_pq_key, public_pq_key_len,
+                 server_public_key, server_public_key_len,
+                 SSH2_SHA512_ALG, SSH2_SHA512_DIG_LEN,
+                 "Unable to verify host key signature sntrup761x25519");
+        if(ret)
+            goto clean_exit;
+
+        exchange_state->c = SSH_MSG_NEWKEYS;
+        exchange_state->state = ssh2_NB_state_sent;
+    }
+
+    if(exchange_state->state == ssh2_NB_state_sent) {
+        rc = ssh2_transport_send(session, &exchange_state->c, 1, NULL, 0);
+        if(rc == LIBSSH2_ERROR_EAGAIN)
+            return rc;
+        else if(rc) {
+            ret = ssh2_err(session, rc,
+                           "Unable to send NEWKEYS message sntrup761x25519");
+            goto clean_exit;
+        }
+
+        exchange_state->state = ssh2_NB_state_sent2;
+    }
+
+    if(exchange_state->state == ssh2_NB_state_sent2) {
+        ret = kex_finish(session, exchange_state,
+                         SSH2_SHA512_ALG, SSH2_SHA512_DIG_LEN);
+        if(ret == LIBSSH2_ERROR_EAGAIN)
+            return ret;
+    }
+
+clean_exit:
+    kex_curve25519_exchange_state_cleanup(session, exchange_state);
+
+    return ret;
+}
+
+static int kex_method_sntrup761x25519_key_exchange(
+    LIBSSH2_SESSION *session, struct key_exchange_state_low *key_state)
+{
+    int ret = 0;
+    int rc = 0;
+
+    if(key_state->state == ssh2_NB_state_idle) {
+        key_state->public_key_oct = NULL;
+        key_state->state = ssh2_NB_state_created;
+    }
+
+    if(key_state->state == ssh2_NB_state_created) {
+        unsigned char *s = NULL;
+
+        rc = ssh2_curve25519_new(session,
+                                 &key_state->curve25519_public_key,
+                                 &key_state->curve25519_private_key);
+        if(rc) {
+            ret = ssh2_err(session, rc, "Unable to create x25519 private key");
+            goto clean_exit;
+        }
+
+        key_state->sntrup761_public_key =
+            SSH2_ALLOC(session, SSH2_SNTRUP761_PUBLIC_KEY_LEN);
+        key_state->sntrup761_private_key =
+            SSH2_ALLOC(session, SSH2_SNTRUP761_PRIVATE_KEY_LEN);
+        if(!key_state->sntrup761_public_key ||
+           !key_state->sntrup761_private_key) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_ALLOC,
+                           "Unable to allocate sntrup761 keys");
+            goto clean_exit;
+        }
+
+        rc = ssh2_sntrup761_keypair(key_state->sntrup761_public_key,
+                                    key_state->sntrup761_private_key);
+        if(rc) {
+            ret = ssh2_err(session, LIBSSH2_ERROR_KEX_FAILURE,
+                           "Unable to create sntrup761 private key");
+            goto clean_exit;
+        }
+
+        key_state->request[0] = SSH2_MSG_KEX_ECDH_INIT;
+        s = key_state->request + 1;
+        ssh2_store_hybrid_str(&s, key_state->sntrup761_public_key,
+                                  SSH2_SNTRUP761_PUBLIC_KEY_LEN,
+                                  key_state->curve25519_public_key,
+                                  SSH2_ED25519_KEY_LEN);
+        key_state->request_len = SSH2_SNTRUP761_PUBLIC_KEY_LEN +
+                                 SSH2_ED25519_KEY_LEN + 5;
+
+        ssh2_deb((session, LIBSSH2_TRACE_KEX,
+                  "Initiating sntrup761x25519 SHA2"));
+
+        key_state->state = ssh2_NB_state_sent;
+    }
+
+    if(key_state->state == ssh2_NB_state_sent) {
+        rc = ssh2_transport_send(session, key_state->request,
+                                 key_state->request_len, NULL, 0);
+        if(rc == LIBSSH2_ERROR_EAGAIN)
+            return rc;
+        if(rc) {
+            ret = ssh2_err(session, rc, "Unable to send ECDH_INIT");
+            goto clean_exit;
+        }
+
+        key_state->state = ssh2_NB_state_sent1;
+    }
+
+    if(key_state->state == ssh2_NB_state_sent1) {
+        rc = ssh2_packet_require(session, SSH2_MSG_KEX_ECDH_REPLY,
+                                 &key_state->data, &key_state->data_len, 0,
+                                 NULL, 0, &key_state->req_state);
+        if(rc == LIBSSH2_ERROR_EAGAIN)
+            return rc;
+        if(rc) {
+            ret = ssh2_err(session, rc,
+                           "Timeout waiting for ECDH_REPLY reply");
+            goto clean_exit;
+        }
+
+        key_state->state = ssh2_NB_state_sent2;
+    }
+
+    if(key_state->state == ssh2_NB_state_sent2) {
+        ret = kex_sntrup761x25519_sha512(session, key_state->data,
+                                         key_state->data_len,
+                                         key_state->curve25519_public_key,
+                                         key_state->curve25519_private_key,
+                                         key_state->sntrup761_public_key,
+                                         key_state->sntrup761_private_key,
+                                         &key_state->exchange_state);
+
+        if(ret == LIBSSH2_ERROR_EAGAIN)
+            return ret;
+    }
+
+clean_exit:
+
+    kex_method_sntrup761x25519_cleanup(session, key_state);
+
+    return ret;
+}
+#endif /* LIBSSH2_SNTRUP761 */
 #endif /* LIBSSH2_ED25519 */
 
 #define KEX_METHOD_FLAG_REQ_ENC_HOSTKEY  0x0001
@@ -2870,6 +3179,21 @@ static const struct kex_method kex_method_ssh_mlkem768_x25519_sha256 = {
     KEX_METHOD_FLAG_REQ_SIGN_HOSTKEY,
 };
 #endif /* LIBSSH2_MLKEM */
+#if LIBSSH2_SNTRUP761
+static const struct kex_method kex_method_ssh_sntrup761_x25519_sha512 = {
+    "sntrup761x25519-sha512",
+    kex_method_sntrup761x25519_key_exchange,
+    kex_method_sntrup761x25519_cleanup,
+    KEX_METHOD_FLAG_REQ_SIGN_HOSTKEY,
+};
+static const struct kex_method
+kex_method_ssh_sntrup761_x25519_sha512_openssh = {
+    "sntrup761x25519-sha512@openssh.com",
+    kex_method_sntrup761x25519_key_exchange,
+    kex_method_sntrup761x25519_cleanup,
+    KEX_METHOD_FLAG_REQ_SIGN_HOSTKEY,
+};
+#endif /* LIBSSH2_SNTRUP761 */
 #endif /* LIBSSH2_ED25519 */
 
 /* this kex method signals that client can receive extensions
@@ -2900,6 +3224,10 @@ static const struct kex_method *kex_methods[] = {
     &kex_method_ssh_mlkem768_x25519_sha256,
 #endif
 #endif /* LIBSSH2_MLKEM */
+#if LIBSSH2_SNTRUP761
+    &kex_method_ssh_sntrup761_x25519_sha512,
+    &kex_method_ssh_sntrup761_x25519_sha512_openssh,
+#endif
 #if LIBSSH2_ECDSA
     &kex_method_ecdh_sha2_nistp521,
     &kex_method_ecdh_sha2_nistp384,
